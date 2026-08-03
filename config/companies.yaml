@@ -1,0 +1,21 @@
+companies:
+  barclays:
+    name: Barclays
+    aliases: [barclays, barclays plc]
+    expected_primary_currency: GBP
+  hsbc:
+    name: HSBC Holdings
+    aliases: [hsbc, hsbc holdings]
+    expected_primary_currency: USD
+  lloyds:
+    name: Lloyds Banking Group
+    aliases: [lloyds, lloyds banking group]
+    expected_primary_currency: GBP
+  natwest:
+    name: NatWest Group
+    aliases: [natwest, natwest group]
+    expected_primary_currency: GBP
+  standard_chartered:
+    name: Standard Chartered
+    aliases: [standard chartered, standard_chartered, standard-chartered]
+    expected_primary_currency: USD
