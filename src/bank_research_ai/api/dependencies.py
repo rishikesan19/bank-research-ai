@@ -1,11 +1,37 @@
 """Lazy runtime construction and dependency health state."""
 
+import secrets
 from functools import lru_cache
+from typing import Annotated
+
+from fastapi import Depends, Header, HTTPException, status
 
 from bank_research_ai.cache.answer_cache import AnswerCache
 from bank_research_ai.cache.redis_client import ResilientRedis
 from bank_research_ai.cache.session_store import SessionStore
 from bank_research_ai.config import Settings, get_settings
+
+SettingsDependency = Annotated[Settings, Depends(get_settings)]
+
+
+def require_api_key(
+    settings: SettingsDependency,
+    supplied_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> None:
+    """Require the shared key when configured, and always in production."""
+    expected_key = settings.api_key
+    authentication_enabled = settings.app_env.lower() == "production" or bool(expected_key)
+    if not authentication_enabled:
+        return
+    if (
+        not expected_key
+        or not supplied_key
+        or not secrets.compare_digest(expected_key, supplied_key)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid API key",
+        )
 
 
 class Runtime:

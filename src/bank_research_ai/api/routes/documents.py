@@ -1,10 +1,11 @@
 """Document catalogue endpoints."""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from bank_research_ai.api.dependencies import require_api_key
 from bank_research_ai.document_registry import load_registry
 
-router = APIRouter(prefix="/api/v1", tags=["documents"])
+router = APIRouter(prefix="/api/v1", tags=["documents"], dependencies=[Depends(require_api_key)])
 
 
 @router.get("/documents")

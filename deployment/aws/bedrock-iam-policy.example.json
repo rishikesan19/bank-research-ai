@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InvokeConfiguredBedrockModels",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:<region>::foundation-model/<chat-model-id>",
+        "arn:aws:bedrock:<region>::foundation-model/<embedding-model-id>",
+        "<inference-profile-arn-if-used>"
+      ]
+    }
+  ]
+}
