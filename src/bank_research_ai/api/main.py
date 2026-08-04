@@ -4,7 +4,8 @@ import time
 import uuid
 
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse
 
@@ -33,9 +34,23 @@ app.add_middleware(
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    request_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+    request.state.request_id = request_id
     started = time.perf_counter()
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        log.error(
+            "unhandled_request_error",
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+            exception_type=type(exc).__name__,
+        )
+        response = ORJSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": request_id},
+        )
     duration_ms = (time.perf_counter() - started) * 1000
     response.headers["x-request-id"] = request_id
     response.headers["x-response-time-ms"] = f"{duration_ms:.2f}"
@@ -48,6 +63,32 @@ async def request_context(request: Request, call_next):
         duration_ms=round(duration_ms, 2),
     )
     return response
+
+
+def _error_body(request: Request, detail: str) -> dict[str, str]:
+    body = {"detail": detail}
+    request_id = getattr(request.state, "request_id", None)
+    if request_id:
+        body["request_id"] = request_id
+    return body
+
+
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException) -> ORJSONResponse:
+    return ORJSONResponse(
+        status_code=exc.status_code,
+        content=_error_body(request, str(exc.detail)),
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError) -> ORJSONResponse:
+    del exc
+    return ORJSONResponse(
+        status_code=422,
+        content=_error_body(request, "Request validation failed"),
+    )
 
 
 app.include_router(health.router)

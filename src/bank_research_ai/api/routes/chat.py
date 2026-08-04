@@ -7,12 +7,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
-from bank_research_ai.api.dependencies import Runtime, get_runtime
+from bank_research_ai.api.dependencies import Runtime, get_runtime, require_api_key
 from bank_research_ai.api.schemas import ChatRequest, ChatResponse
 from bank_research_ai.cache.answer_cache import build_cache_key, collection_version
 from bank_research_ai.models import QuestionType
 
-router = APIRouter(prefix="/api/v1", tags=["chat"])
+router = APIRouter(prefix="/api/v1", tags=["chat"], dependencies=[Depends(require_api_key)])
 RuntimeDependency = Annotated[Runtime, Depends(get_runtime)]
 
 
@@ -57,7 +57,9 @@ def _chat(request: ChatRequest, runtime: Runtime) -> ChatResponse:
             }
         )
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="RAG service is temporarily unavailable"
+        ) from exc
     response = ChatResponse(
         answer=state["generated_answer"],
         question_type=QuestionType(state["question_type"]),
@@ -85,8 +87,9 @@ def chat(request: ChatRequest, runtime: RuntimeDependency):
 
 @router.post("/chat/stream")
 def chat_stream(request: ChatRequest, runtime: RuntimeDependency):
+    response = _chat(request, runtime)
+
     def events():
-        response = _chat(request, runtime)
         yield f"data: {json.dumps(response.model_dump(mode='json'))}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")

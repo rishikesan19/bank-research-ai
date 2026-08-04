@@ -98,6 +98,10 @@ Start from `.env.example` and adjust at least the AWS profile/model IDs for live
 
 | Setting | Default/example | Purpose |
 |---|---|---|
+| `APP_ENV` | `development` | Enables production validation when set to `production` |
+| `LOG_LEVEL` | `INFO` | Structured application log level |
+| `API_BASE_URL` | `http://localhost:8000` | FastAPI URL used by Streamlit |
+| `API_KEY` | blank | Optional locally; required shared key in production |
 | `AWS_REGION` | `eu-west-2` | Bedrock region |
 | `AWS_PROFILE` | `finance-rag` | Local named profile; set blank when using another credential provider |
 | `BEDROCK_CHAT_MODEL_ID` | blank | Required for live answer generation and `check-bedrock` |
@@ -123,6 +127,9 @@ Start from `.env.example` and adjust at least the AWS profile/model IDs for live
 `ENABLE_STREAMING` and `MAX_UPLOAD_SIZE_MB` are present in the settings model but are not
 currently applied: the SSE route always exists, emits one complete event, and there is no upload
 endpoint yet.
+
+In production, both Bedrock model IDs and `API_KEY` are required, and wildcard CORS is rejected.
+Leave `AWS_PROFILE` blank on EC2 so boto3 uses temporary credentials from the attached IAM role.
 
 Do not store AWS access keys, GitHub tokens, or other credentials in `.env`. The file is ignored
 by Git; `.env.example` is intentionally safe to commit.
@@ -311,6 +318,7 @@ Bash/curl example:
 ```bash
 curl -X POST http://localhost:8000/api/v1/chat \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: $API_KEY" \
   -d '{"question":"Compare HSBC and Barclays CET1 ratios in 2025.","companies":["hsbc","barclays"],"years":[2025],"include_evidence":true}'
 ```
 
@@ -459,16 +467,149 @@ therefore require credentials supplied by the deployment environment (preferably
 workload identity) or an explicit credential-mount override managed outside the committed file.
 Do not place long-lived AWS access keys in `.env`.
 
+## Production-style deployment
+
+The repository includes a simple one-host deployment for
+`https://bankresearch.rishikesan.dev`. This is a **portfolio-grade production-style deployment**.
+It has not been validated for regulated financial production use.
+
+```mermaid
+flowchart LR
+    USER[User] --> CF[Cloudflare DNS]
+    CF --> NGINX[Nginx on EC2]
+    NGINX --> UI[Streamlit container]
+    NGINX --> API[FastAPI container]
+    API --> Q[Qdrant container]
+    API --> R[Redis container]
+    API --> B[Amazon Bedrock]
+```
+
+Start from [.env.production.example](.env.production.example), validate
+[compose.production.yml](compose.production.yml), and follow the complete beginner-oriented
+[AWS EC2 deployment guide](docs/aws-ec2-deployment.md). The target is Ubuntu Server 24.04 LTS in
+`eu-west-2`, initially on a `t3.medium` with 40–50 GB gp3 storage and an Elastic IP.
+
+## Production Docker services
+
+Production Compose runs four services on one private bridge network:
+
+- `api`: one non-root FastAPI/Uvicorn process, bound only to `127.0.0.1:8000`.
+- `frontend`: non-root Streamlit, bound only to `127.0.0.1:8501` and calling `http://api:8000`.
+- `qdrant`: pinned container with a named persistent volume and no host port.
+- `redis`: pinned Alpine container with append-only persistence, a named volume, and no host port.
+
+All services use `restart: unless-stopped`, health checks, and Docker log rotation. Neither AWS
+credentials nor the Docker socket are mounted. Bedrock credentials come from the EC2 IAM role via
+the standard AWS credential-provider chain.
+
+```bash
+cp .env.production.example .env.production
+docker compose -f compose.production.yml config
+docker compose -f compose.production.yml build
+docker compose -f compose.production.yml up -d
+```
+
+## Nginx
+
+[deployment/nginx/bankresearch.conf](deployment/nginx/bankresearch.conf) is installed directly on
+the EC2 host. It sends `/api/`, `/health`, and `/ready` to FastAPI and all other paths to
+Streamlit. It forwards the normal proxy headers, supports Streamlit WebSockets, disables API
+buffering for the existing SSE route, and does not cache generated API responses.
+
+Nginx and Certbot intentionally remain outside Compose so host-level TLS setup stays conventional
+and easy to inspect.
+
+## HTTPS and Certbot
+
+After DNS points directly to the Elastic IP, install `nginx`, `certbot`, and
+`python3-certbot-nginx` on Ubuntu, copy and enable the site, then run:
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+sudo certbot --nginx -d bankresearch.rishikesan.dev
+sudo certbot renew --dry-run
+```
+
+No certificate files belong in this repository. `.dev` domains require HTTPS in browsers.
+
+## Cloudflare DNS
+
+Create an `A` record named `bankresearch` pointing to the EC2 Elastic IP, with TTL `Auto` and
+proxy status **DNS only** for initial certificate setup. This resolves to
+`bankresearch.rishikesan.dev`. After Certbot has installed and verified the origin certificate,
+Cloudflare proxying may optionally be enabled; it is not required.
+
+## API-key authentication
+
+`/health` and `/ready` are public. Document catalogue, chat, SSE, session, and evaluation routes
+accept one shared key in the `X-API-Key` header. Authentication is disabled when local development
+has a blank `API_KEY`; production requires a configured key. Comparisons use a timing-safe secret
+comparison, and neither logs nor the Streamlit UI display the key.
+
+The Streamlit container reads the same `API_KEY` and automatically adds the header to protected
+requests. This is intentionally simple shared-secret protection, not user authentication.
+
+## EC2 setup
+
+The deployment guide covers the security group, Elastic IP, least-privilege Bedrock role, Docker
+Engine/Compose installation, `.env.production`, Nginx, service verification, updates, shutdown,
+and cleanup. Ports 8000, 8501, 6333, 6334, and 6379 must not be opened in the EC2 security group.
+
+## Daily EC2 schedule
+
+Two Amazon EventBridge Scheduler schedules can start the instance at 09:00 and stop it at 18:00,
+Monday–Friday. Select the `Europe/London` timezone so daylight-saving changes are handled. Docker
+and Nginx must start at boot:
+
+```bash
+sudo systemctl enable docker
+sudo systemctl enable nginx
+```
+
+The application may be unavailable outside the documented EC2 schedule.
+
+## CI checks
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pull requests and pushes to `main`.
+It installs Python 3.12 and `uv`, checks Ruff formatting/linting, runs mocked tests, builds both
+Docker images, and validates production Compose. CI receives no AWS credentials, performs no live
+Bedrock/Qdrant/Redis calls, pushes no images, and performs no deployment.
+
+## Resource usage
+
+Start with `t3.medium` and inspect `free -h` plus `docker stats`. Move to `t3.large` only if memory
+is consistently insufficient. Qdrant and Redis run on the same EC2 server. Large Docling parsing
+jobs should normally be run locally rather than on this initial host.
+
+## Cost warning
+
+EC2, EBS, public IPv4/Elastic IP use, EventBridge Scheduler, data transfer, and Amazon Bedrock may
+create AWS charges. Stopping EC2 reduces compute usage but does not remove every charge; EBS and
+public IPv4 costs can continue. Follow the cleanup section in the deployment guide when finished.
+
+## Production limitations
+
+- There is no high availability or automatic failover; every service runs on one EC2 instance.
+- Qdrant and Redis share the same host and depend on local named volumes.
+- One shared API key protects all clients; there are no users, roles, or rate limits.
+- Generated responses are not financial advice.
+- Citation validation checks provenance but does not guarantee complete semantic support.
+- The deployment has no automated AWS provisioning or deployment process.
+- Scheduled stopping makes the application intentionally unavailable outside operating hours.
+
 ## Logging and deployment security
 
 HTTP middleware emits JSON logs containing request ID, method, path, status, and duration. It does
-not log request bodies or report context. Inputs are schema-validated, CORS origins are configured,
-retrieved context is bounded, and arithmetic operations are allow-listed.
+not log request bodies, API keys, AWS credentials, or report context. Every response has an
+`X-Request-ID` header; JSON errors include that ID and do not expose stack traces. Inputs are
+schema-validated, CORS origins are configured, retrieved context is bounded, and arithmetic
+operations are allow-listed.
 
-The API currently has no authentication, rate limiting, upload endpoint, TLS termination, or
-request-body size middleware. A production deployment should add these at the application or
-reverse-proxy/platform layer, store secrets in a managed secret store, restrict Qdrant/Redis
-network access, and use IAM roles instead of local AWS profiles.
+The API has shared-key authentication but no rate limiting, upload endpoint, or user accounts.
+Nginx terminates TLS in the documented deployment and limits request-body size. Production secrets
+remain host-managed in `.env.production`; Qdrant/Redis are network-restricted and EC2 uses an IAM
+role instead of a local AWS profile.
 
 ## Known limitations
 
@@ -487,4 +628,4 @@ network access, and use IAM roles instead of local AWS profiles.
 
 Potential next steps include wiring the evaluation helpers into the live workflow, human-reviewed
 ground truth, hybrid sparse/dense retrieval, stronger table and claim provenance, token streaming,
-authentication, rate limiting, and deployment templates for managed infrastructure.
+rate limiting, and deployment templates for managed infrastructure.

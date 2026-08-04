@@ -8,7 +8,11 @@ import uuid
 import httpx
 import streamlit as st
 
-API_URL = st.sidebar.text_input("API URL", os.getenv("API_URL", "http://localhost:8000"))
+from bank_research_ai.frontend_client import APIConfigurationError, protected_request
+
+API_URL = st.sidebar.text_input(
+    "API URL", os.getenv("API_BASE_URL", os.getenv("API_URL", "http://localhost:8000"))
+)
 BANKS = {
     "Barclays": "barclays",
     "HSBC Holdings": "hsbc",
@@ -39,8 +43,10 @@ include_all = st.sidebar.checkbox(
 )
 
 if st.sidebar.button("Reset session"):
-    with contextlib.suppress(httpx.HTTPError):
-        httpx.delete(f"{API_URL}/api/v1/sessions/{st.session_state.session_id}", timeout=5)
+    with contextlib.suppress(httpx.HTTPError, APIConfigurationError):
+        protected_request(
+            "DELETE", f"{API_URL}/api/v1/sessions/{st.session_state.session_id}", timeout=5
+        )
     st.session_state.session_id = str(uuid.uuid4())
     st.session_state.messages = []
     st.rerun()
@@ -71,7 +77,9 @@ if question := st.chat_input("Ask about the annual reports"):
     with st.chat_message("assistant"):
         try:
             with st.spinner("Researching annual reports…"):
-                response = httpx.post(f"{API_URL}/api/v1/chat", json=payload, timeout=180)
+                response = protected_request(
+                    "POST", f"{API_URL}/api/v1/chat", json=payload, timeout=180
+                )
                 response.raise_for_status()
                 data = response.json()
             st.markdown(data["answer"])
@@ -89,6 +97,9 @@ if question := st.chat_input("Ask about the annual reports"):
                     )
                     st.text(evidence["page_content"][:1200])
             answer = data["answer"]
+        except APIConfigurationError as exc:
+            answer = str(exc)
+            st.error(answer)
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             answer = f"API request failed: {exc}"
             st.error(answer)
