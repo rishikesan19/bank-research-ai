@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     api_base_url: str = "http://localhost:8000"
     api_key: str | None = None
     aws_region: str = "eu-west-2"
-    aws_profile: str | None = "finance-rag"
+    aws_profile: str | None = None
     bedrock_chat_model_id: str = ""
     bedrock_embedding_model_id: str = ""
     parser_backend: str = "local"

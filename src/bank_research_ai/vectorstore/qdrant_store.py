@@ -41,7 +41,7 @@ def ingest_chunks(
     settings: Settings,
     embeddings: RetryingBedrockEmbeddings,
     *,
-    batch_size: int = 32,
+    batch_size: int = 4,
     limit: int | None = None,
 ) -> dict[str, int]:
     documents = load_parsed_chunks(settings.parsed_dir)
