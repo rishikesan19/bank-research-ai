@@ -10,6 +10,24 @@ The repository does not include the source PDFs. Live parsing, ingestion, and an
 you to supply the reports and configure the external services described below. The normal test
 suite uses mocks or in-memory substitutes and does not require AWS, Qdrant, or Redis.
 
+## Live deployment
+
+**Application:** [https://bankresearch.rishikesan.dev](https://bankresearch.rishikesan.dev/)
+
+The portfolio deployment is live on one AWS EC2 instance in `eu-west-2`. As verified on
+6 August 2026:
+
+- the Streamlit application, [`/health`](https://bankresearch.rishikesan.dev/health), and
+  [`/ready`](https://bankresearch.rishikesan.dev/ready) return HTTP 200 over HTTPS;
+- Cloudflare proxies the public domain to Nginx on EC2;
+- FastAPI, Streamlit, Qdrant, and Redis are healthy Docker Compose services;
+- the `bank_annual_reports` Qdrant collection is green with 15,276 ingested chunks; and
+- Amazon Bedrock uses temporary credentials from the attached EC2 IAM role.
+
+The deployment may be unavailable outside its documented operating schedule. It remains a
+portfolio-grade demonstration and must not be treated as financial advice or as a regulated
+financial production service.
+
 ## Architecture
 
 ```mermaid
@@ -469,9 +487,9 @@ Do not place long-lived AWS access keys in `.env`.
 
 ## Production-style deployment
 
-The repository includes a simple one-host deployment for
-`https://bankresearch.rishikesan.dev`. This is a **portfolio-grade production-style deployment**.
-It has not been validated for regulated financial production use.
+The one-host deployment is running at
+[bankresearch.rishikesan.dev](https://bankresearch.rishikesan.dev/). This is a **portfolio-grade
+production-style deployment**. It has not been validated for regulated financial production use.
 
 ```mermaid
 flowchart LR
@@ -488,6 +506,10 @@ Start from [.env.production.example](.env.production.example), validate
 [compose.production.yml](compose.production.yml), and follow the complete beginner-oriented
 [AWS EC2 deployment guide](docs/aws-ec2-deployment.md). The target is Ubuntu Server 24.04 LTS in
 `eu-west-2`, initially on a `t3.medium` with 40–50 GB gp3 storage and an Elastic IP.
+
+The live environment uses `/opt/bank-research-ai` as its project directory, the EC2 IAM role for
+Bedrock authentication, `eu.anthropic.claude-sonnet-4-6` for chat, and
+`amazon.titan-embed-text-v2:0` for embeddings. Secrets and AWS access keys are not committed.
 
 ## Production Docker services
 
@@ -521,8 +543,9 @@ and easy to inspect.
 
 ## HTTPS and Certbot
 
-After DNS points directly to the Elastic IP, install `nginx`, `certbot`, and
-`python3-certbot-nginx` on Ubuntu, copy and enable the site, then run:
+The live site uses a Let's Encrypt certificate installed by Certbot. For a new or rebuilt host,
+point DNS directly to the Elastic IP, install `nginx`, `certbot`, and `python3-certbot-nginx`, copy
+and enable the site, then run:
 
 ```bash
 sudo nginx -t
@@ -535,10 +558,10 @@ No certificate files belong in this repository. `.dev` domains require HTTPS in 
 
 ## Cloudflare DNS
 
-Create an `A` record named `bankresearch` pointing to the EC2 Elastic IP, with TTL `Auto` and
-proxy status **DNS only** for initial certificate setup. This resolves to
-`bankresearch.rishikesan.dev`. After Certbot has installed and verified the origin certificate,
-Cloudflare proxying may optionally be enabled; it is not required.
+The `bankresearch` A record points to the EC2 Elastic IP. It was initially **DNS only** for
+certificate setup and is now proxied through Cloudflare. Cloudflare SSL/TLS mode is **Full
+(strict)** so both browser-to-Cloudflare and Cloudflare-to-origin traffic use HTTPS and the origin
+certificate is validated. The origin IP is deliberately not recorded in this public README.
 
 ## API-key authentication
 
@@ -555,6 +578,73 @@ requests. This is intentionally simple shared-secret protection, not user authen
 The deployment guide covers the security group, Elastic IP, least-privilege Bedrock role, Docker
 Engine/Compose installation, `.env.production`, Nginx, service verification, updates, shutdown,
 and cleanup. Ports 8000, 8501, 6333, 6334, and 6379 must not be opened in the EC2 security group.
+
+## Production operations
+
+Routine checks on EC2:
+
+```bash
+cd /opt/bank-research-ai
+docker compose -f compose.production.yml ps
+curl -i http://127.0.0.1:8000/health
+curl -i http://127.0.0.1:8000/ready
+docker compose -f compose.production.yml run --rm -T api \
+  python -m bank_research_ai.cli collection-status
+df -h /
+free -h
+sudo nginx -t
+curl -I https://bankresearch.rishikesan.dev
+```
+
+Safe application update flow, preserving the named Qdrant and Redis volumes:
+
+```bash
+cd /opt/bank-research-ai
+git status
+git pull --ff-only
+docker compose -f compose.production.yml build api frontend
+docker compose -f compose.production.yml up -d --force-recreate api frontend
+docker compose -f compose.production.yml ps
+curl -i http://127.0.0.1:8000/ready
+curl -I https://bankresearch.rishikesan.dev
+```
+
+Commit or otherwise preserve any emergency source edits made directly on EC2 before pulling.
+Never use `docker compose down -v`, `docker volume rm`, or `docker system prune --volumes` during a
+routine update because those commands can delete the persistent vector database.
+
+## Production ingestion and Qdrant backup
+
+Parsed chunks are not copied into the production API image. One-off collection and ingestion
+commands mount the uploaded EC2 data directory read-only:
+
+```bash
+docker compose -f compose.production.yml run --rm -T \
+  -v "$PWD/data:/app/data:ro" \
+  api \
+  python -m bank_research_ai.cli ingest
+```
+
+Ingestion is resumable because stable chunk IDs are checked before insert. The completed live
+collection contains 15,276 points. Long-running ingestion should run inside `tmux`; Bedrock
+throttling may require smaller batches and a slower retry cadence.
+
+Qdrant persists in the named `bank-research-ai_qdrant_data` volume. A filesystem-level backup can
+be created with:
+
+```bash
+mkdir -p backups
+docker run --rm \
+  -v bank-research-ai_qdrant_data:/data:ro \
+  -v "$PWD/backups:/backup" \
+  alpine \
+  tar -czf /backup/qdrant-$(date +%Y%m%d-%H%M).tar.gz -C /data .
+
+tar -tzf backups/qdrant-*.tar.gz >/dev/null && echo "Backup archive is valid"
+```
+
+For the strongest filesystem-level consistency, briefly stop Qdrant before archiving it or use a
+Qdrant snapshot workflow.
 
 ## Daily EC2 schedule
 
@@ -580,7 +670,10 @@ Bedrock/Qdrant/Redis calls, pushes no images, and performs no deployment.
 
 Start with `t3.medium` and inspect `free -h` plus `docker stats`. Move to `t3.large` only if memory
 is consistently insufficient. Qdrant and Redis run on the same EC2 server. Large Docling parsing
-jobs should normally be run locally rather than on this initial host.
+jobs should normally be run locally rather than on this initial host. The production host uses a
+small swap file for limited protection against transient memory spikes, but swap is not a
+substitute for sufficient RAM. Docker build cache and large Python/ML image layers also require
+active disk monitoring.
 
 ## Cost warning
 
